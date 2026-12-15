@@ -23,13 +23,16 @@ class Printer(NamedTuple):
     retract: float
     flow: float
     max_flow: float
+    wall_speed: float
+    inner_speed: float
+    min_layer_time: float
 
     def fits(self, cols, rows):
         return max(cols, rows) * PITCH + 6 <= self.bed  # Include the skirt.
 
 
-ENDER = Printer(350, 'PRINT_START EXTRUDER=255 BED=80', 0.6, 1, 10)
-OPENQ1 = Printer(245, 'PRINT_START BED=80 HOTEND=245 CHAMBER=0', 0.1, 0.96, 22)
+ENDER = Printer(350, 'PRINT_START EXTRUDER=255 BED=80', 0.6, 1, 10, 30, 30, 8)
+OPENQ1 = Printer(245, 'PRINT_START BED=80 HOTEND=245 CHAMBER=0', 0.1, 0.96, 20, 200, 300, 10)
 
 # Z, socket face inset, spring width, enclosed junction area per quadrant (mm²).
 # Areas exclude the swept bead footprints. The last two layers have no backing.
@@ -219,6 +222,31 @@ def layers(cols, rows):
         previous = z
 
 
+def feed(path, height, printer):
+    kind, widths, _ = path
+    if kind == 'pocket':
+        return 120
+
+    # Limit the whole path by its widest bead so the nozzle never surges at a spring.
+    area = (max(widths) - height * (1 - math.pi / 4)) * height
+    multiplier = SHARED_FLOW if kind in ('rib', 'rail') else 1
+    limit = printer.max_flow / (area * printer.flow * multiplier)
+    speed = printer.inner_speed if kind in ('rib', 'rail') else printer.wall_speed
+    return int(60 * min(speed, limit * 0.995))
+
+
+def layer_feeds(paths, z, height, printer):
+    feeds = [feed(path, height, printer) for path in paths]
+    if z == height:
+        return [min(1200, f) for f in feeds]
+
+    # Travel and acceleration add time, so extrusion time is a lower bound.
+    seconds = sum(60 * math.dist(a, b) / f for (_, _, points), f in zip(paths, feeds)
+                  for a, b in pairwise(points))
+    scale = min(1, seconds / printer.min_layer_time)
+    return [int(f * scale) for f in feeds]
+
+
 def extrusion(path, height, bounds, printer):
     kind, widths, points = path
     if kind == 'pocket':
@@ -228,13 +256,6 @@ def extrusion(path, height, bounds, printer):
 
     loss = height * (1 - math.pi / 4)
     center = printer.bed / 2
-
-    # Keep feed constant through the widest pad without exceeding melt capacity.
-    peak = max(widths) - loss
-    multiplier = SHARED_FLOW if kind in ('rib', 'rail') else 1
-    limit = printer.max_flow / (peak * height * printer.flow * multiplier)
-    speed = min(20 if height == LAYERS[0][0] else 30, int(limit))
-    yield f'G1 F{60 * speed}'
 
     previous = None
     for (a, b), width in zip(pairwise(points), widths, strict=True):
@@ -269,13 +290,16 @@ def gcode(cols, rows, printer=ENDER):
             paths.insert(0, uniform('skirt', 0.75, outline(cols, rows, 23.4)))
         if z == 1.4:
             yield 'M106 S51'
-        for path in paths:
+        feeds = layer_feeds(paths, z, height, printer)
+        for path, speed in zip(paths, feeds, strict=True):
             kind, _, points = path
             x, y = points[0]
             yield f";TYPE:{roles.get(kind, 'Inner wall')}\n;{kind}"
             yield f'G1 Z{z + 0.2:.3f} F900'
             yield f'G1 X{center+x:.3f} Y{center+y:.3f} F12000'
             yield f'G1 Z{z:.3f} F900\nG1 E{printer.retract} F1500'
+            if kind != 'pocket':
+                yield f'G1 F{speed}'
             yield from extrusion(path, height, bounds, printer)
             yield f'G1 E-{printer.retract} F1500'
     yield 'M106 S0\nPRINT_END'
