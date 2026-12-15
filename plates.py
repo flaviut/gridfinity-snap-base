@@ -1,55 +1,77 @@
-"""Generate Gridfinity click plates for the 0.6 mm Klipper PETG profile."""
+"""Generate Gridfinity click plates using a sliced OrcaSlicer reference."""
 
+import argparse
 import math
 import random
-import sys
-from itertools import pairwise
+import re
+from functools import cache
+from itertools import accumulate, pairwise
 from pathlib import Path
-from typing import NamedTuple
+
+from orca import Printer
 
 PITCH = 42
-CORNER = 17  # Corner centers are 4 mm from the grid lines.
+RADIUS = 4
 SPRING = 0.55
 PAD_WIDTH = 1.0
 SHARED_FLOW = 1.03
 POCKET_FILL = 0.80
-SEAM_SEED = random.getrandbits(64)  # Share seam positions across this run's exports.
-FILAMENT_AREA = math.pi * (1.75 / 2) ** 2
+SEAM_SEED = random.getrandbits(64)
 
 
-class Printer(NamedTuple):
-    bed: int
-    start: str
-    retract: float
-    flow: float
-    max_flow: float
-    wall_speed: float
-    inner_speed: float
-    min_layer_time: float
+class Axis:
+    def __init__(self, sizes):
+        sizes = list(sizes)
+        self.length = sum(sizes)
+        if not sizes or any(not 0 < size <= PITCH for size in sizes):
+            raise ValueError('Cell dimensions must be in (0, 42] mm.')
+        if any(size != PITCH for size in sizes[1:-1]):
+            raise ValueError('Only outside cells can be partial.')
 
-    def fits(self, cols, rows):
-        return max(cols, rows) * PITCH + 6 <= self.bed  # Include the skirt.
+        # A socket needs two corner radii. Smaller margins join the rim instead.
+        self.low = sizes.pop(0) if sizes[0] <= 2 * RADIUS + 0.1 else 0
+        self.high = sizes.pop() if sizes and sizes[-1] <= 2 * RADIUS + 0.1 else 0
+        if not sizes:
+            raise ValueError('No room for a socket on this axis.')
+        self.offset = (self.low - self.high) / 2
+        self.half = sum(sizes) / 2
+        self.edges = list(accumulate(sizes, initial=-self.half))
+        self.spans = list(pairwise(self.edges))
 
 
-ENDER = Printer(350, 'PRINT_START EXTRUDER=255 BED=80', 0.6, 1, 10, 30, 30, 8)
-OPENQ1 = Printer(245, 'PRINT_START BED=80 HOTEND=245 CHAMBER=0', 0.1, 0.96, 20, 200, 300, 10)
+class Plate:
+    def __init__(self, widths, depths):
+        self.x = Axis(widths)
+        self.y = Axis(depths)
+        self.size = self.x.length, self.y.length
+        self.offset = self.x.offset, self.y.offset
+        self.bounds = self.x.half - RADIUS, self.y.half - RADIUS
 
-# Z, socket face inset, spring width, enclosed junction area per quadrant (mm²).
-# Areas exclude the swept bead footprints. The last two layers have no backing.
-LAYERS = [
-    (0.2, 2.15, 0.8, 1.0633),
-    (0.6, 2.15, 0.8, 1.0184),
-    (1.0, 2.15, 0.8, 1.0184),
-    (1.4, 2.15, 0.8, 1.0184),
-    (1.8, 2.15, 0.8, 1.0184),
-    (2.2, 2.15, 0.8, 1.0184),
-    (2.5, 2.15, 0.8, 1.0392),
-    (2.8, 2.0, 0.7, 0.9769),
-    (3.05, 1.725, 0.6, 0.7922),
-    (3.30, 1.475, 0, 1.2136),
-    (3.575, 1.0, 0, 0),
-    (3.85, 0.90, 0, 0),
-]
+    def cells(self):
+        for j, (bottom, top) in enumerate(self.y.spans):
+            spans = self.x.spans if j % 2 == 0 else reversed(self.x.spans)
+            for left, right in spans:
+                yield (left + right) / 2, (bottom + top) / 2, round(right - left, 6), round(top - bottom, 6)
+
+
+def turn(point, quarter):
+    x, y = point
+    return ((x, y), (-y, x), (-x, -y), (y, -x))[quarter % 4]
+
+
+def uniform(kind, width, points):
+    return kind, [width] * (len(points) - 1), points
+
+
+def seam_walls(rng):
+    # Visit all four walls before reshuffling, without repeating across batches.
+    previous = None
+    while True:
+        walls = rng.sample(range(4), 4)
+        if walls[0] == previous:
+            continue
+        yield from walls
+        previous = walls[-1]
 
 
 def spring():
@@ -64,260 +86,314 @@ def spring():
     return ramp + [(-x, y) for x, y in reversed(ramp)]
 
 
-def turn(point, quarter):
-    x, y = point
-    return ((x, y), (-y, x), (-x, -y), (y, -x))[quarter % 4]
+BUMP = spring()
 
 
-def corner(edge):
-    radius = edge - CORNER
-    for i in range(17):
-        angle = math.pi * i / 32
-        yield CORNER + radius * math.sin(angle), -CORNER - radius * math.cos(angle)
+def slots(x, y, w, h):
+    # Retain the half-cell nearest the full grid on each shortened axis.
+    if min(w, h) < PITCH / 2:
+        return ((),) * 4
+
+    def centers(position, size):
+        if size == PITCH:
+            return (-10.5, 10.5)
+        return (-math.copysign(size / 2 - 10.5, position),)
+
+    xs, ys = centers(x, w), centers(y, h)
+    return (xs if h == PITCH or y > 0 else (),
+            ys if w == PITCH or x < 0 else (),
+            tuple(-v for v in reversed(xs)) if h == PITCH or y < 0 else (),
+            tuple(-v for v in reversed(ys)) if w == PITCH or x > 0 else ())
 
 
-def loop(edge, bumps=()):
-    # Start halfway along a rigid anchor, not at a spring root.
-    side = [(0, -edge)]
-    side += [(10.5 + x, -edge + y) for x, y in bumps]
-    side.extend(corner(edge))
-    side += [turn((x - 10.5, -edge + y), 1) for x, y in bumps]
-    return [turn(p, q) for q in range(4) for p in side] + [side[0]]
+def contour(w, h, sides, seam, bumps=((),) * 4, role='rim', loss=0):
+    # Walk the four walls in their own coordinates. Never stretch a spring or arc.
+    points, widths = [], []
+    for q, centers in enumerate(bumps):
+        a, b = (w / 2, h / 2) if q % 2 == 0 else (h / 2, w / 2)
+        inset, width = sides[q]
+        next_inset, next_width = sides[(q + 1) % 4]
+        straight = []
+        if role == 'rail':
+            for c in centers:
+                straight.extend([(c - 6, 0, width), (c - 5, -loss / 2, width - loss),
+                                 (c + 5, -loss / 2, width - loss), (c + 6, 0, width)])
+        else:
+            straight = [(c + u, v, width) for c in centers for u, v in BUMP]
+
+        # On short sides the midpoint can be flexible. Use the rigid corner instead.
+        rigid = all(abs(c) > 6.5 for c in centers)
+        if rigid:
+            straight.append((0, 0, width))
+        for s, delta, bead in sorted(straight):
+            if q == seam and s == 0 and rigid:
+                start = len(points)
+            points.append(turn((s, -b + inset + delta), q))
+            widths.append(bead)
+
+        if q == seam and not rigid:
+            start = len(points) + 8
+        for i in range(17):
+            angle = math.pi * i / 32
+            u = a - RADIUS + (RADIUS - next_inset) * math.sin(angle)
+            v = -b + RADIUS - (RADIUS - inset) * math.cos(angle)
+            points.append(turn((u, v), q))
+            widths.append(width + (next_width - width) * i / 16)
+
+    points = points[start:] + points[:start + 1]
+    widths = widths[start:] + widths[:start + 1]
+    return role, [(a + b) / 2 for a, b in pairwise(widths)], points
 
 
-def backing(edge, width, loss):
-    # Widen only toward the roots to bond the spring without filling its gap.
-    offset = loss / 2
-    ramps = [(-6, 0), (-5, -offset), (5, -offset), (6, 0)]
-    points = loop(edge - offset, ramps)
-    anchor = width + loss
-    transition = width + offset
-    span = [anchor, transition, width, transition]
-    corner_steps = (len(points) - 1) // 4 - 2 * len(span)
-    quarter = span + [anchor] * corner_steps + span[::-1]
-    return 'rail', quarter * 4, points
+def rim(plate, pitch, loss, seam):
+    x, y = plate.x, plate.y
+    sides, strips = [], []
+    for q, extra in enumerate((y.low, x.high, y.high, x.low)):
+        # Share sub-cell margins between the perimeter and parallel solid passes.
+        count = math.ceil((pitch + extra) / (PAD_WIDTH - loss) - 1e-9)
+        step = (pitch + extra) / count
+        sides.append((pitch - step / 2, step + loss))
+        a, b = (x.half, y.half) if q % 2 == 0 else (y.half, x.half)
+        for i in range(1, count):
+            v = -b + pitch - (i + 0.5) * step
+            u = (a - RADIUS) * (-1) ** i
+            strips.append(uniform('rim', step + loss, [turn((-u, v), q), turn((u, v), q)]))
+    yield contour(2 * x.half, 2 * y.half, sides, seam)
+    yield from strips
 
 
-def uniform(kind, width, points):
-    return kind, [width] * (len(points) - 1), points
-
-
-def outline(cols, rows, edge):
-    def stretch(value, count):
-        offset = math.copysign((count - 1) * PITCH / 2, value) if value else 0
-        return value + offset
-
-    return [(stretch(x, cols), stretch(y, rows)) for x, y in loop(edge)]
-
-
-def rib_pair(count, pitch, width, ends):
+def rib_pair(edges, pitch, width, ends):
     # Widen the pair in motion, keeping the two beads in contact through the taper.
     wide = pitch + PAD_WIDTH - width
-    half = count * PITCH / 2
     ramp = [(2 + i / 2, (wide + (pitch - wide) * i / 4) / 2) for i in range(5)]
     taper = [PAD_WIDTH + (width - PAD_WIDTH) * (i + 0.5) / 4 for i in range(4)]
-
-    points = [(-half + ends[0] + wide / 2, wide / 2)]
+    points = [(edges[0] + ends[0] + wide / 2, wide / 2)]
     widths = []
-    for i in range(count):
-        left = i * PITCH - half
+    for left, right in pairwise(edges):
         points.extend((left + x, y) for x, y in ramp)
-        points.extend((left + PITCH - x, y) for x, y in reversed(ramp))
+        points.extend((right - x, y) for x, y in reversed(ramp))
         widths.extend([PAD_WIDTH, *taper, width, *taper[::-1]])
-
-    points.append((half - ends[1] - wide / 2, wide / 2))
+    points.append((edges[-1] - ends[1] - wide / 2, wide / 2))
     widths.append(PAD_WIDTH)
-
     yield widths, points
     yield widths[::-1], [(x, -y) for x, y in reversed(points)]
 
 
-def frame(cols, rows, pitch, width, quarter, rim_wall):
-    # Alternate which pair runs through each junction. The other pair ends
-    # against it so the nozzle never prints the crossing twice.
-    if quarter % 2:
-        cols, rows = rows, cols
+def frame(plate, pitch, width, index):
+    # Alternate which pair runs through each junction without double-printing it.
+    x, y = (plate.x, plate.y) if index % 2 == 0 else (plate.y, plate.x)
 
-    def place(points):
-        return [turn(p, quarter) for p in points]
+    def place(u, v):
+        return (u, v) if index % 2 == 0 else (v, u)
 
-    rim = place(outline(cols, rows, 21 - pitch / 2))
-    start = (rim_wall - quarter) % 4 * ((len(rim) - 1) // 4)
-    yield uniform('rim', width, rim[start:] + rim[1:start + 1])
-    for j in range(1, rows):
-        y = (j - rows / 2) * PITCH
-        for widths, path in rib_pair(cols, pitch, width, (pitch, pitch)):
-            yield 'rib', widths, place([(u, y + v) for u, v in path])
+    for row in y.edges[1:-1]:
+        for widths, path in rib_pair(x.edges, pitch, width, (pitch, pitch)):
+            yield 'rib', widths, [place(u, row + v) for u, v in path]
 
     wide = pitch + PAD_WIDTH - width
-    for i in range(1, cols):
-        x = (i - cols / 2) * PITCH
-        for j in range(rows):
-            y = (j - (rows - 1) / 2) * PITCH
-            ends = (pitch if j == 0 else wide, pitch if j == rows - 1 else wide)
-            for widths, path in rib_pair(1, pitch, width, ends):
-                yield 'rib', widths, place([(x - v, y + u) for u, v in path])
+    for col in x.edges[1:-1]:
+        for j, span in enumerate(y.spans):
+            ends = (pitch if j == 0 else wide, pitch if j == len(y.spans) - 1 else wide)
+            for widths, path in rib_pair(span, pitch, width, ends):
+                yield 'rib', widths, [place(col - v, u) for u, v in path]
 
 
-def seam_walls(rng):
-    # Visit all four walls before reshuffling, without repeating across batches.
-    previous = None
-    while True:
-        walls = rng.sample(range(4), 4)
-        if walls[0] == previous:
-            continue
-        yield from walls
-        previous = walls[-1]
+@cache
+def pocket_area(pitch, loss):
+    # Integrate the gap between a tapered rib and the round socket, plus the
+    # space left by the round end of the perpendicular rib. Units are mm².
+    radius = RADIUS - pitch + loss / 2
+    pad = PAD_WIDTH - loss / 2
+    area = 0
+    for i in range(200):
+        t = (i + 0.5) / 200
+        x = RADIUS * t
+        arc = RADIUS - math.sqrt(max(0, radius**2 - (RADIUS - x)**2))
+        rib = pad - (PAD_WIDTH - pitch - loss) * max(0, (x - 2) / 2)
+        area += 2 * RADIUS * max(0, min(x, arc) - rib)
+        dx = t * pad - (PAD_WIDTH - loss) / 2
+        cap = math.sqrt(max(0, (PAD_WIDTH / 2)**2 - dx**2))
+        area += pad * max(0, PAD_WIDTH / 2 - loss - cap)
+    return area / 200
 
 
-def layout(cols, rows, path, walls):
-    kind, widths, points = path
-    # Keep backing and spring seams on opposite rigid midpoints.
-    offset = 2 if kind == 'rail' else 0
-    rotations = [[turn(p, q + offset) for p in points] for q in range(4)]
-    for j in range(rows):
-        for i in range(cols):
-            col = cols - 1 - i if j % 2 else i
-            x = PITCH * (col - (cols - 1) / 2)
-            y = PITCH * (j - (rows - 1) / 2)
-            rotated = rotations[walls[j * cols + col]]
-            yield kind, widths, [(x + u, y + v) for u, v in rotated]
-
-
-def pockets(cols, rows, area):
-    # One stationary deposit in each enclosed quadrant of a four-way junction.
-    diameter = 2 * math.sqrt(area * POCKET_FILL / math.pi)
-    for j in range(1, rows):
-        y = (j - rows / 2) * PITCH
-        for i in range(1, cols):
-            x = (i - cols / 2) * PITCH
+def pockets(plate, pitch, loss):
+    diameter = 2 * math.sqrt(pocket_area(pitch, loss) * POCKET_FILL / math.pi)
+    for y in plate.y.edges[1:-1]:
+        for x in plate.x.edges[1:-1]:
             for q in range(4):
                 u, v = turn((1.36, 1.36), q)
                 yield 'pocket', [diameter], [(x + u, y + v)]
 
 
-def layers(cols, rows):
+def sockets(plate, pitch, loss, face, spring_width, walls):
+    rails, loops = [], []
+    for (x, y, w, h), wall in zip(plate.cells(), walls, strict=True):
+        bumps = slots(x, y, w, h) if spring_width else ((),) * 4
+        inset = 1.5 * pitch + (loss / 2 if spring_width else 0)
+        width = pitch + loss + (loss if spring_width else 0)
+        rail = contour(w, h, [(inset, width)] * 4, (wall + 2) % 4, bumps, 'rail', loss)
+        rails.append(translate(rail, x, y))
+        if spring_width:
+            side = (face - spring_width / 2, spring_width)
+            role = 'spring' if any(bumps) else 'filler'
+            loops.append(translate(contour(w, h, [side] * 4, wall, bumps, role), x, y))
+    yield from rails
+    yield from pockets(plate, pitch, loss)
+    yield from loops
+
+
+def translate(path, x, y):
+    kind, widths, points = path
+    return kind, widths, [(x + u, y + v) for u, v in points]
+
+
+def layers(plate, printer):
     rng = random.Random(SEAM_SEED)
-    rim = seam_walls(rng)
-    sockets = [seam_walls(rng) for _ in range(cols * rows)]
-    previous = 0
-    for index, (z, face, spring_width, area) in enumerate(LAYERS):
-        height = round(z - previous, 3)
+    outer = seam_walls(rng)
+    seams = [seam_walls(rng) for _ in plate.cells()]
+    # Round the top surface to the nearest whole layer as in the reference slice.
+    count = 1 + round((3.85 - printer.first_height) / printer.height)
+    for index in range(count):
+        z = round(printer.first_height + index * printer.height, 5)
+        height = printer.height if index else printer.first_height
+        chamfer = max(0, z - height / 2 - 2.5)
+        face = 2.15 - chamfer
+        spring_width = max(0.6, 0.8 - chamfer / 2) if chamfer < 0.5 else 0
         loss = height * (1 - math.pi / 4)
         pitch = face - loss if face <= 1 else (face - spring_width - loss / 2) / 2
         width = pitch + loss
 
-        paths = list(frame(cols, rows, pitch, width, index, next(rim)))
-        walls = [next(socket) for socket in sockets]
+        paths = list(rim(plate, pitch, loss, next(outer)))
+        paths.extend(frame(plate, pitch, width, index))
         if face > 1:
-            edge = 21 - 1.5 * pitch
-            rail = backing(edge, width, loss) if spring_width else uniform('rail', width, loop(edge))
-            paths.extend(layout(cols, rows, rail, walls))
-            paths.extend(pockets(cols, rows, area))
-
-        if spring_width:
-            points = loop(21 - face + spring_width / 2, spring())
-            paths.extend(layout(cols, rows, uniform('spring', spring_width, points), walls))
+            walls = [next(socket) for socket in seams]
+            paths.extend(sockets(plate, pitch, loss, face, spring_width, walls))
         yield z, height, paths
-        previous = z
 
 
-def feed(path, height, printer):
-    kind, widths, _ = path
-    if kind == 'pocket':
-        return 120
-
-    # Limit the whole path by its widest bead so the nozzle never surges at a spring.
-    area = (max(widths) - height * (1 - math.pi / 4)) * height
-    multiplier = SHARED_FLOW if kind in ('rib', 'rail') else 1
-    limit = printer.max_flow / (area * printer.flow * multiplier)
-    speed = printer.inner_speed if kind in ('rib', 'rail') else printer.wall_speed
-    return int(60 * min(speed, limit * 0.995))
+def skirt(plate):
+    path = contour(*plate.size, [(-2.4, 0.75)] * 4, 0, role='skirt')
+    dx, dy = plate.offset
+    return translate(path, -dx, -dy)
 
 
-def layer_feeds(paths, z, height, printer):
-    feeds = [feed(path, height, printer) for path in paths]
-    if z == height:
-        return [min(1200, f) for f in feeds]
-
-    # Travel and acceleration add time, so extrusion time is a lower bound.
-    seconds = sum(60 * math.dist(a, b) / f for (_, _, points), f in zip(paths, feeds)
-                  for a, b in pairwise(points))
-    scale = min(1, seconds / printer.min_layer_time)
-    return [int(f * scale) for f in feeds]
+def path_flow(kind, printer, index):
+    if kind in ('spring', 'filler', 'rim'):
+        flow = printer.outer_flow
+    elif kind in ('rail', 'rib'):
+        flow = printer.inner_flow
+    else:
+        flow = 1
+    return printer.flow * flow * (printer.first_flow if not index else 1)
 
 
-def extrusion(path, height, bounds, printer):
+def layer_feeds(paths, index, height, printer):
+    # Keep each extrusion continuous at one speed, including its widest pad.
+    feeds = []
+    seconds = 0
+    for kind, widths, points in paths:
+        if kind == 'pocket':
+            feeds.append(min(120, int(60 * printer.max_flow / printer.filament_area)))
+            continue
+        area = (max(widths) - height * (1 - math.pi / 4)) * height
+        inner = kind in ('rib', 'rail')
+        flow = path_flow(kind, printer, index) * (SHARED_FLOW if inner else 1)
+        limit = printer.max_flow / (area * flow)
+        speed = printer.inner_speed if inner else printer.wall_speed
+        if not index:
+            speed = printer.first_speed
+        feed = int(60 * min(speed, limit * 0.995))
+        feeds.append(feed)
+        seconds += sum(math.dist(a, b) for a, b in pairwise(points)) * 60 / feed
+
+    # Only slow the model, never the stationary deposits.
+    if index and seconds < printer.min_layer_time:
+        scale = seconds / printer.min_layer_time
+        for i, (kind, _, _) in enumerate(paths):
+            if kind != 'pocket':
+                feeds[i] = min(feeds[i], max(int(60 * printer.min_speed), int(feeds[i] * scale)))
+    return feeds, seconds
+
+
+def extrusion(path, height, index, bounds, origin, printer):
     kind, widths, points = path
+    ratio = path_flow(kind, printer, index) / printer.filament_area
     if kind == 'pocket':
         volume = math.pi * (widths[0] / 2) ** 2 * height
-        yield f'G1 E{volume * printer.flow / FILAMENT_AREA:.6f} F120'
+        yield f'G1 E{volume * ratio:.6f}'
         return
 
     loss = height * (1 - math.pi / 4)
-    center = printer.bed / 2
-
     previous = None
     for (a, b), width in zip(pairwise(points), widths, strict=True):
         if width != previous:
             yield f';WIDTH:{width:.4f}'
             previous = width
-
-        # Keep extra material off exterior walls and the flexible loops.
         shared = kind == 'rib' or (kind == 'rail' and all(
             abs(u + v) / 2 < limit for u, v, limit in zip(a, b, bounds)
         ))
-        flow = printer.flow * (SHARED_FLOW if shared else 1)
         area = height * (width - loss)
-        e = math.dist(a, b) * area * flow / FILAMENT_AREA
-        yield f'G1 X{center+b[0]:.3f} Y{center+b[1]:.3f} E{e:.6f}'
+        e = math.dist(a, b) * area * ratio * (SHARED_FLOW if shared else 1)
+        yield f'G1 X{origin[0]+b[0]:.3f} Y{origin[1]+b[1]:.3f} E{e:.6f}'
 
 
-def gcode(cols, rows, printer=ENDER):
-    if not printer.fits(cols, rows):
-        raise ValueError('Plate and skirt exceed the printer bed.')
-
-    center = printer.bed / 2
-    roles = {'skirt': 'Skirt', 'spring': 'Outer wall'}
-    yield '; Gridfinity click plate | 0.6 mm nozzle | 1.75 mm PETG'
+def gcode(plate, printer):
+    if any(size > limit for size, limit in zip(plate.size, printer.bed.usable)):
+        raise ValueError('Plate and skirt exceed the usable print bed.')
+    origin = tuple(c + d for c, d in zip(printer.bed.center, plate.offset))
+    roles = {'skirt': 'Skirt', 'spring': 'Outer wall', 'rim': 'Outer wall', 'filler': 'Outer wall'}
+    yield f'; Gridfinity click plate | {printer.name} | {printer.material}'
     yield printer.start
-    yield 'G21\nG90\nM83\nM106 S0\nG92 E0'
-    yield f'G1 E-{printer.retract} F1500'
-    bounds = [(n - 1) * PITCH / 2 + CORNER for n in (cols, rows)]
-    for z, height, paths in layers(cols, rows):
+    yield 'G21\nG90\nM83\nG92 E0'
+    retract = f'G1 E-{printer.retract:g} F{60 * printer.retract_speed:g}'
+    if printer.retract:
+        yield retract
+    for index, (z, height, paths) in enumerate(layers(plate, printer)):
         yield f';LAYER_CHANGE\n;Z:{z}\n;HEIGHT:{height}'
-        if z == 0.2:
-            paths.insert(0, uniform('skirt', 0.75, outline(cols, rows, 23.4)))
-        if z == 1.4:
-            yield 'M106 S51'
-        feeds = layer_feeds(paths, z, height, printer)
-        for path, speed in zip(paths, feeds, strict=True):
+        yield from printer.layer_commands
+        if not index:
+            paths.insert(0, skirt(plate))
+        if index == 1 and printer.second_layer:
+            yield printer.second_layer
+        feeds, seconds = layer_feeds(paths, index, height, printer)
+        yield f'M106 S{printer.fan(index, seconds)}'
+        travel = printer.travel if index else printer.first_travel
+        for path, feed in zip(paths, feeds, strict=True):
             kind, _, points = path
             x, y = points[0]
             yield f";TYPE:{roles.get(kind, 'Inner wall')}\n;{kind}"
-            yield f'G1 Z{z + 0.2:.3f} F900'
-            yield f'G1 X{center+x:.3f} Y{center+y:.3f} F12000'
-            yield f'G1 Z{z:.3f} F900\nG1 E{printer.retract} F1500'
-            if kind != 'pocket':
-                yield f'G1 F{speed}'
-            yield from extrusion(path, height, bounds, printer)
-            yield f'G1 E-{printer.retract} F1500'
-    yield 'M106 S0\nPRINT_END'
+            if printer.travel_accel:
+                yield f'M204 S{printer.travel_accel:g}'
+            yield f'G1 Z{z + printer.hop:.3f} F{60 * printer.z_speed:g}'
+            yield f'G1 X{origin[0]+x:.3f} Y{origin[1]+y:.3f} F{60 * travel:g}'
+            if printer.hop:
+                yield f'G1 Z{z:.3f} F{60 * printer.z_speed:g}'
+            accel = printer.inner_accel if kind in ('rail', 'rib') else printer.wall_accel
+            if not index:
+                accel = printer.first_accel
+            if accel:
+                yield f'M204 S{accel:g}'
+            if printer.retract:
+                yield f'G1 E{printer.retract:g} F{60 * printer.prime_speed:g}'
+            yield f'G1 F{feed}'
+            yield from extrusion(path, height, index, plate.bounds, origin, printer)
+            if printer.retract:
+                yield retract
+    yield printer.end
 
 
-def preview(cols, rows):
-    colors = {'spring': '#ed6c38', 'rail': '#287f91', 'rim': '#287f91', 'rib': '#15465a'}
-    w, h = cols * PITCH + 4, rows * PITCH + 4
-    yield f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w*10}" height="{h*10}">'
-    yield f'<rect width="{w}" height="{h}" fill="#faf9f5"/>'
-    yield f'<g transform="translate({w/2} {h/2}) scale(1 -1)" fill="none" stroke-linecap="round" stroke-linejoin="round">'
-    _, _, paths = next(layers(cols, rows))
+def drawing(plate, printer):
+    colors = {'spring': '#ed6c38', 'rail': '#287f91', 'rim': '#287f91',
+              'rib': '#15465a', 'filler': '#287f91'}
+    _, _, paths = next(layers(plate, printer))
+    dx, dy = plate.offset
+    yield f'<g transform="translate({dx} {dy})" fill="none" stroke-linecap="round" stroke-linejoin="round">'
     for kind, widths, points in paths:
         if kind == 'pocket':
             x, y = points[0]
             yield f'<circle cx="{x}" cy="{y}" r="{widths[0]/2:.4f}" fill="#dba143"/>'
             continue
-
         start = 0
         for end in range(1, len(points)):
             if end < len(widths) and widths[end] == widths[start]:
@@ -325,16 +401,43 @@ def preview(cols, rows):
             coords = ' '.join(f'{x:.3f},{y:.3f}' for x, y in points[start:end+1])
             yield f'<polyline points="{coords}" stroke="{colors[kind]}" stroke-width="{widths[start]:.4f}"/>'
             start = end
+    yield '</g>'
+
+
+def preview(plate, printer):
+    w, h = (s + 4 for s in plate.size)
+    yield f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w*10}" height="{h*10}">'
+    yield f'<rect width="{w}" height="{h}" fill="#faf9f5"/>'
+    yield f'<g transform="translate({w/2} {h/2}) scale(1 -1)">'
+    yield from drawing(plate, printer)
     yield '</g></svg>'
 
 
-if __name__ == '__main__':
-    cols, rows = map(int, sys.argv[1:] or (2, 2))
-    if not (1 <= cols <= 8 and 1 <= rows <= 8):
-        sys.exit('Expected 1–8 columns and rows for the 350 mm bed.')
+def reference(path):
+    if not path:
+        matches = list(Path().glob('slicer-reference*.gcode'))
+        if len(matches) != 1:
+            raise ValueError('Specify one OrcaSlicer export with --reference FILE.gcode.')
+        path = matches[0]
+    return Printer(path)
 
-    size = f'{cols}x{rows}'
-    Path(f'plate-{size}.svg').write_text('\n'.join(preview(cols, rows)) + '\n')
-    for name, printer in [('plate', ENDER), ('OpenQ1', OPENQ1)]:
-        if printer.fits(cols, rows):
-            Path(f'{name}-{size}.gcode').write_text('\n'.join(gcode(cols, rows, printer)) + '\n')
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('cols', type=int, nargs='?', default=2)
+    parser.add_argument('rows', type=int, nargs='?', default=2)
+    parser.add_argument('--reference', type=Path)
+    args = parser.parse_args()
+    try:
+        printer = reference(args.reference)
+        size = f'{args.cols}x{args.rows}'
+        plate = Plate([PITCH] * args.cols, [PITCH] * args.rows)
+        name = re.sub(r'[^\w-]', '', printer.name.split()[0])
+        Path(f'{name}-{size}.gcode').write_text('\n'.join(gcode(plate, printer)) + '\n')
+        Path(f'plate-{size}.svg').write_text('\n'.join(preview(plate, printer)) + '\n')
+    except (KeyError, ValueError, OSError) as error:
+        parser.error(str(error))
+
+
+if __name__ == '__main__':
+    main()
