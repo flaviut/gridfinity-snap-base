@@ -11,6 +11,7 @@ CORNER = 17  # Corner centers are 4 mm from the grid lines.
 SPRING = 0.55
 PAD_WIDTH = 1.0
 SHARED_FLOW = 1.03
+POCKET_FILL = 0.80
 FILAMENT_AREA = math.pi * (1.75 / 2) ** 2
 
 
@@ -28,20 +29,21 @@ class Printer(NamedTuple):
 ENDER = Printer(350, 'PRINT_START EXTRUDER=255 BED=80', 0.6, 1, 10)
 OPENQ1 = Printer(245, 'PRINT_START BED=80 HOTEND=245 CHAMBER=0', 0.1, 0.96, 22)
 
-# Z, distance from grid line to socket face, spring width.
+# Z, socket face inset, spring width, enclosed junction area per quadrant (mm²).
+# Areas exclude the swept bead footprints. The last two layers have no backing.
 LAYERS = [
-    (0.2, 2.15, 0.8),
-    (0.6, 2.15, 0.8),
-    (1.0, 2.15, 0.8),
-    (1.4, 2.15, 0.8),
-    (1.8, 2.15, 0.8),
-    (2.2, 2.15, 0.8),
-    (2.5, 2.15, 0.8),
-    (2.8, 2.0, 0.7),
-    (3.05, 1.725, 0.6),
-    (3.30, 1.475, 0),
-    (3.575, 1.0, 0),
-    (3.85, 0.90, 0),
+    (0.2, 2.15, 0.8, 1.0633),
+    (0.6, 2.15, 0.8, 1.0184),
+    (1.0, 2.15, 0.8, 1.0184),
+    (1.4, 2.15, 0.8, 1.0184),
+    (1.8, 2.15, 0.8, 1.0184),
+    (2.2, 2.15, 0.8, 1.0184),
+    (2.5, 2.15, 0.8, 1.0392),
+    (2.8, 2.0, 0.7, 0.9769),
+    (3.05, 1.725, 0.6, 0.7922),
+    (3.30, 1.475, 0, 1.2136),
+    (3.575, 1.0, 0, 0),
+    (3.85, 0.90, 0, 0),
 ]
 
 
@@ -162,9 +164,21 @@ def layout(cols, rows, path, quarter):
             yield kind, widths, [(x + u, y + v) for u, v in points]
 
 
+def pockets(cols, rows, area):
+    # One stationary deposit in each enclosed quadrant of a four-way junction.
+    diameter = 2 * math.sqrt(area * POCKET_FILL / math.pi)
+    for j in range(1, rows):
+        y = (j - rows / 2) * PITCH
+        for i in range(1, cols):
+            x = (i - cols / 2) * PITCH
+            for q in range(4):
+                u, v = turn((1.36, 1.36), q)
+                yield 'pocket', [diameter], [(x + u, y + v)]
+
+
 def layers(cols, rows):
     previous = 0
-    for index, (z, face, spring_width) in enumerate(LAYERS):
+    for index, (z, face, spring_width, area) in enumerate(LAYERS):
         height = round(z - previous, 3)
         loss = height * (1 - math.pi / 4)
         pitch = face - loss if face <= 1 else (face - spring_width - loss / 2) / 2
@@ -175,6 +189,7 @@ def layers(cols, rows):
             edge = 21 - 1.5 * pitch
             rail = backing(edge, width, loss) if spring_width else uniform('rail', width, loop(edge))
             paths.extend(layout(cols, rows, rail, index))
+            paths.extend(pockets(cols, rows, area))
 
         if spring_width:
             points = loop(21 - face + spring_width / 2, spring())
@@ -185,6 +200,11 @@ def layers(cols, rows):
 
 def extrusion(path, height, bounds, printer):
     kind, widths, points = path
+    if kind == 'pocket':
+        volume = math.pi * (widths[0] / 2) ** 2 * height
+        yield f'G1 E{volume * printer.flow / FILAMENT_AREA:.6f} F120'
+        return
+
     loss = height * (1 - math.pi / 4)
     center = printer.bed / 2
 
@@ -248,6 +268,11 @@ def preview(cols, rows):
     yield f'<g transform="translate({w/2} {h/2}) scale(1 -1)" fill="none" stroke-linecap="round" stroke-linejoin="round">'
     _, _, paths = next(layers(cols, rows))
     for kind, widths, points in paths:
+        if kind == 'pocket':
+            x, y = points[0]
+            yield f'<circle cx="{x}" cy="{y}" r="{widths[0]/2:.4f}" fill="#dba143"/>'
+            continue
+
         start = 0
         for end in range(1, len(points)):
             if end < len(widths) and widths[end] == widths[start]:
