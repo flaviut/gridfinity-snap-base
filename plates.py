@@ -1,6 +1,7 @@
 """Generate Gridfinity click plates for the 0.6 mm Klipper PETG profile."""
 
 import math
+import random
 import sys
 from itertools import pairwise
 from pathlib import Path
@@ -12,6 +13,7 @@ SPRING = 0.55
 PAD_WIDTH = 1.0
 SHARED_FLOW = 1.03
 POCKET_FILL = 0.80
+SEAM_SEED = random.getrandbits(64)  # Share seam positions across this run's exports.
 FILAMENT_AREA = math.pi * (1.75 / 2) ** 2
 
 
@@ -127,7 +129,7 @@ def rib_pair(count, pitch, width, ends):
     yield widths[::-1], [(x, -y) for x, y in reversed(points)]
 
 
-def frame(cols, rows, pitch, width, quarter):
+def frame(cols, rows, pitch, width, quarter, rim_wall):
     # Alternate which pair runs through each junction. The other pair ends
     # against it so the nozzle never prints the crossing twice.
     if quarter % 2:
@@ -136,7 +138,9 @@ def frame(cols, rows, pitch, width, quarter):
     def place(points):
         return [turn(p, quarter) for p in points]
 
-    yield uniform('rim', width, place(outline(cols, rows, 21 - pitch / 2)))
+    rim = place(outline(cols, rows, 21 - pitch / 2))
+    start = (rim_wall - quarter) % 4 * ((len(rim) - 1) // 4)
+    yield uniform('rim', width, rim[start:] + rim[1:start + 1])
     for j in range(1, rows):
         y = (j - rows / 2) * PITCH
         for widths, path in rib_pair(cols, pitch, width, (pitch, pitch)):
@@ -152,16 +156,29 @@ def frame(cols, rows, pitch, width, quarter):
                 yield 'rib', widths, place([(x - v, y + u) for u, v in path])
 
 
-def layout(cols, rows, path, quarter):
-    # Move the seam between rigid midpoints on successive layers.
+def seam_walls(rng):
+    # Visit all four walls before reshuffling, without repeating across batches.
+    previous = None
+    while True:
+        walls = rng.sample(range(4), 4)
+        if walls[0] == previous:
+            continue
+        yield from walls
+        previous = walls[-1]
+
+
+def layout(cols, rows, path, walls):
     kind, widths, points = path
-    points = [turn(p, quarter) for p in points]
+    # Keep backing and spring seams on opposite rigid midpoints.
+    offset = 2 if kind == 'rail' else 0
+    rotations = [[turn(p, q + offset) for p in points] for q in range(4)]
     for j in range(rows):
         for i in range(cols):
             col = cols - 1 - i if j % 2 else i
             x = PITCH * (col - (cols - 1) / 2)
             y = PITCH * (j - (rows - 1) / 2)
-            yield kind, widths, [(x + u, y + v) for u, v in points]
+            rotated = rotations[walls[j * cols + col]]
+            yield kind, widths, [(x + u, y + v) for u, v in rotated]
 
 
 def pockets(cols, rows, area):
@@ -177,6 +194,9 @@ def pockets(cols, rows, area):
 
 
 def layers(cols, rows):
+    rng = random.Random(SEAM_SEED)
+    rim = seam_walls(rng)
+    sockets = [seam_walls(rng) for _ in range(cols * rows)]
     previous = 0
     for index, (z, face, spring_width, area) in enumerate(LAYERS):
         height = round(z - previous, 3)
@@ -184,16 +204,17 @@ def layers(cols, rows):
         pitch = face - loss if face <= 1 else (face - spring_width - loss / 2) / 2
         width = pitch + loss
 
-        paths = list(frame(cols, rows, pitch, width, index))
+        paths = list(frame(cols, rows, pitch, width, index, next(rim)))
+        walls = [next(socket) for socket in sockets]
         if face > 1:
             edge = 21 - 1.5 * pitch
             rail = backing(edge, width, loss) if spring_width else uniform('rail', width, loop(edge))
-            paths.extend(layout(cols, rows, rail, index))
+            paths.extend(layout(cols, rows, rail, walls))
             paths.extend(pockets(cols, rows, area))
 
         if spring_width:
             points = loop(21 - face + spring_width / 2, spring())
-            paths.extend(layout(cols, rows, uniform('spring', spring_width, points), index))
+            paths.extend(layout(cols, rows, uniform('spring', spring_width, points), walls))
         yield z, height, paths
         previous = z
 
