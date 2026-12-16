@@ -41,6 +41,7 @@ class Axis:
 
 class Plate:
     def __init__(self, widths, depths):
+        self.widths, self.depths = widths, depths
         self.x = Axis(widths)
         self.y = Axis(depths)
         self.size = self.x.length, self.y.length
@@ -145,13 +146,14 @@ def contour(w, h, sides, seam, bumps=((),) * 4, role='rim', loss=0):
     return role, [(a + b) / 2 for a, b in pairwise(widths)], points
 
 
-def rim(plate, pitch, loss, seam):
+def rim(plate, pitch, loss, seam, foot):
     x, y = plate.x, plate.y
     sides, strips = [], []
     for q, extra in enumerate((y.low, x.high, y.high, x.low)):
         # Share sub-cell margins between the perimeter and parallel solid passes.
-        count = math.ceil((pitch + extra) / (PAD_WIDTH - loss) - 1e-9)
-        step = (pitch + extra) / count
+        span = pitch + extra - foot
+        count = math.ceil(span / (PAD_WIDTH - loss) - 1e-9)
+        step = span / count
         sides.append((pitch - step / 2, step + loss))
         a, b = (x.half, y.half) if q % 2 == 0 else (y.half, x.half)
         for i in range(1, count):
@@ -260,22 +262,24 @@ def layers(plate, printer):
         chamfer = max(0, z - height / 2 - 2.5)
         face = 2.15 - chamfer
         spring_width = max(0.6, 0.8 - chamfer / 2) if chamfer < 0.5 else 0
+        # Recede both exposed edges while keeping the rib and rail contacts fixed.
+        foot = printer.foot * max(0, 1 - index / printer.foot_layers)
+        if not spring_width:
+            foot = 0
         loss = height * (1 - math.pi / 4)
         pitch = face - loss if face <= 1 else (face - spring_width - loss / 2) / 2
         width = pitch + loss
 
-        paths = list(rim(plate, pitch, loss, next(outer)))
+        paths = list(rim(plate, pitch, loss, next(outer), foot))
         paths.extend(frame(plate, pitch, width, index))
         if face > 1:
             walls = [next(socket) for socket in seams]
-            paths.extend(sockets(plate, pitch, loss, face, spring_width, walls))
+            paths.extend(sockets(plate, pitch, loss, face - foot, spring_width - foot, walls))
         yield z, height, paths
 
 
-def skirt(plate):
-    path = contour(*plate.size, [(-2.4, 0.75)] * 4, 0, role='skirt')
-    dx, dy = plate.offset
-    return translate(path, -dx, -dy)
+def skirt(size):
+    return contour(*size, [(-2.4, 0.75)] * 4, 0, role='skirt')
 
 
 def path_flow(kind, printer, index):
@@ -339,27 +343,47 @@ def extrusion(path, height, index, bounds, origin, printer):
 
 
 def gcode(plate, printer):
-    if any(size > limit for size, limit in zip(plate.size, printer.bed.usable)):
+    yield from bed_gcode([(plate, 0, 0)], printer)
+
+
+def bed_gcode(placements, printer):
+    width = max(x + plate.size[0] for plate, x, y in placements)
+    depth = max(y + plate.size[1] for plate, x, y in placements)
+    if any(size > limit for size, limit in zip((width, depth), printer.bed.usable)):
         raise ValueError('Plate and skirt exceed the usable print bed.')
-    origin = tuple(c + d for c, d in zip(printer.bed.center, plate.offset))
+    cx, cy = printer.bed.center
+    origins = []
+    for plate, x, y in placements:
+        w, h = plate.size
+        dx, dy = plate.offset
+        origins.append((cx + x + (w - width) / 2 + dx, cy + y + (h - depth) / 2 + dy))
     roles = {'skirt': 'Skirt', 'spring': 'Outer wall', 'rim': 'Outer wall', 'filler': 'Outer wall'}
     yield f'; Gridfinity click plate | {printer.name} | {printer.material}'
+    yield f'; Elephant foot: {printer.foot:g} mm over {printer.foot_layers:g} layers'
     yield printer.start
     yield 'G21\nG90\nM83\nG92 E0'
     retract = f'G1 E-{printer.retract:g} F{60 * printer.retract_speed:g}'
     if printer.retract:
         yield retract
-    for index, (z, height, paths) in enumerate(layers(plate, printer)):
+    stacks = [layers(plate, printer) for plate, _, _ in placements]
+    for index, layer in enumerate(zip(*stacks, strict=True)):
+        z, height, _ = layer[0]
         yield f';LAYER_CHANGE\n;Z:{z}\n;HEIGHT:{height}'
         yield from printer.layer_commands
+        # One skirt and one cooling budget for the entire bed.
+        paths, locations = [], []
         if not index:
-            paths.insert(0, skirt(plate))
+            paths.append(skirt((width, depth)))
+            locations.append((printer.bed.center, None))
+        for (_, _, part), origin, (plate, _, _) in zip(layer, origins, placements, strict=True):
+            paths.extend(part)
+            locations.extend([(origin, plate.bounds)] * len(part))
         if index == 1 and printer.second_layer:
             yield printer.second_layer
         feeds, seconds = layer_feeds(paths, index, height, printer)
         yield f'M106 S{printer.fan(index, seconds)}'
         travel = printer.travel if index else printer.first_travel
-        for path, feed in zip(paths, feeds, strict=True):
+        for path, feed, (origin, bounds) in zip(paths, feeds, locations, strict=True):
             kind, _, points = path
             x, y = points[0]
             yield f";TYPE:{roles.get(kind, 'Inner wall')}\n;{kind}"
@@ -377,7 +401,7 @@ def gcode(plate, printer):
             if printer.retract:
                 yield f'G1 E{printer.retract:g} F{60 * printer.prime_speed:g}'
             yield f'G1 F{feed}'
-            yield from extrusion(path, height, index, plate.bounds, origin, printer)
+            yield from extrusion(path, height, index, bounds, origin, printer)
             if printer.retract:
                 yield retract
     yield printer.end
@@ -413,13 +437,13 @@ def preview(plate, printer):
     yield '</g></svg>'
 
 
-def reference(path):
+def reference(path, elephant_foot=None):
     if not path:
         matches = list(Path().glob('slicer-reference*.gcode'))
         if len(matches) != 1:
             raise ValueError('Specify one OrcaSlicer export with --reference FILE.gcode.')
         path = matches[0]
-    return Printer(path)
+    return Printer(path, elephant_foot)
 
 
 def main():
@@ -427,9 +451,10 @@ def main():
     parser.add_argument('cols', type=int, nargs='?', default=2)
     parser.add_argument('rows', type=int, nargs='?', default=2)
     parser.add_argument('--reference', type=Path)
+    parser.add_argument('--elephant-foot', type=float, help='Override reference compensation in mm')
     args = parser.parse_args()
     try:
-        printer = reference(args.reference)
+        printer = reference(args.reference, args.elephant_foot)
         size = f'{args.cols}x{args.rows}'
         plate = Plate([PITCH] * args.cols, [PITCH] * args.rows)
         name = re.sub(r'[^\w-]', '', printer.name.split()[0])

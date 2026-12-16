@@ -7,7 +7,9 @@ from collections import Counter
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from plates import PITCH, Plate, drawing, gcode, reference
+from plates import PITCH, Plate, bed_gcode, drawing, reference
+
+GAP = 3  # mm between parts inside the shared skirt
 
 
 def split_axis(length, limit, alignment):
@@ -60,6 +62,41 @@ def plan(columns, rows):
     return {i: Plate(*key) for key, i in jobs.items()}, tiles
 
 
+def positions(size, usable, occupied):
+    # Try the bottom-left corners formed by already placed parts.
+    xs = {0, *(right + GAP for _, _, right, _ in occupied)}
+    ys = {0, *(top + GAP for _, _, _, top in occupied)}
+    w, h = size
+    for angle, a, b in ((0, w, h), (90, h, w)):
+        for y in ys:
+            for x in xs:
+                if x + a > usable[0] or y + b > usable[1]:
+                    continue
+                if any(x < right + GAP and x + a + GAP > left and
+                       y < top + GAP and y + b + GAP > bottom
+                       for left, bottom, right, top in occupied):
+                    continue
+                yield y, x, angle, x + a, y + b
+
+
+def pack(jobs, tiles, usable):
+    pending = sorted((i for _, _, i, _ in tiles), key=lambda i: math.prod(jobs[i].size), reverse=True)
+    while pending:
+        bed, occupied, remaining = [], [], []
+        for i in pending:
+            fit = min(positions(jobs[i].size, usable, occupied), default=None)
+            if not fit:
+                remaining.append(i)
+                continue
+            y, x, angle, right, top = fit
+            occupied.append((x, y, right, top))
+            bed.append((i, angle, x, y))
+        if not bed:
+            raise ValueError('Plate exceeds the usable print bed.')
+        yield tuple(bed)
+        pending = remaining
+
+
 def assembly(size, jobs, tiles, printer):
     width, depth = size
     yield f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 {width+4} {depth+4}" width="{width*3}" height="{depth*3}">'
@@ -92,18 +129,25 @@ def export(args, printer):
     columns = split_axis(width, bed_x, args.width_fill)
     rows = split_axis(depth, bed_y, args.depth_fill)
     jobs, tiles = plan(columns, rows)
-    copies = Counter(i for _, _, i, _ in tiles)
+    beds = Counter(pack(jobs, tiles, printer.bed.usable))
     name = re.sub(r'[^\w-]', '', printer.name.split()[0])
     stem = f'{name}-drawer-{width:g}x{depth:g}'
     svg = '\n'.join(assembly((width, depth), jobs, tiles, printer)) + '\n'
     Path(stem + '.svg').write_text(svg)
     with ZipFile(stem + '.zip', 'w', ZIP_DEFLATED) as archive:
         archive.writestr('assembly.svg', svg)
-        for i, plate in jobs.items():
-            w, h = plate.size
-            filename = f'{i:02}-{w:g}x{h:g}mm-print-{copies[i]}x.gcode'
-            archive.writestr(filename, '\n'.join(gcode(plate, printer)) + '\n')
-    print(f'{stem}.zip: {len(tiles)} plates, {len(jobs)} print files')
+        for bed, copies in beds.items():
+            placements, labels = [], []
+            for i, angle, x, y in bed:
+                plate = jobs[i]
+                if angle:
+                    plate = Plate(plate.depths[::-1], plate.widths)
+                placements.append((plate, x, y))
+                w, h = plate.size
+                labels.append(f'{i:02}-{w:g}x{h:g}mm' + ('-rot90' if angle else ''))
+            filename = f'{"+".join(labels)}-print-{copies}x.gcode'
+            archive.writestr(filename, '\n'.join(bed_gcode(placements, printer)) + '\n')
+    print(f'{stem}.zip: {len(tiles)} plates, {beds.total()} beds, {len(beds)} print files')
 
 
 def main():
@@ -111,12 +155,13 @@ def main():
     parser.add_argument('width', type=float)
     parser.add_argument('depth', type=float)
     parser.add_argument('--reference', type=Path)
+    parser.add_argument('--elephant-foot', type=float, help='Override reference compensation in mm')
     parser.add_argument('--width-fill', choices=('left', 'right', 'both'), default='both')
     parser.add_argument('--depth-fill', choices=('bottom', 'top', 'both'), default='top')
     parser.add_argument('--clearance', type=float, default=0, help='Clearance per drawer edge in mm')
     args = parser.parse_args()
     try:
-        export(args, reference(args.reference))
+        export(args, reference(args.reference, args.elephant_foot))
     except (ValueError, KeyError, OSError) as error:
         parser.error(str(error))
 

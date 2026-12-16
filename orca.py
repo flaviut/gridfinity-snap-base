@@ -67,7 +67,7 @@ def _section(text, begin, end):
 
 
 class Printer:
-    def __init__(self, reference):
+    def __init__(self, reference, elephant_foot=None):
         text = reference.read_text(encoding='utf-8-sig')
         config = _section(text, '; CONFIG_BLOCK_START', '; CONFIG_BLOCK_END')
         data = dict(re.findall(r'^; (\w+) = (.*)$', config, re.MULTILINE))
@@ -135,6 +135,10 @@ class Printer:
         self.fan_delay = number('close_fan_the_first_x_layers')
         self.first_height = number('initial_layer_print_height')
         self.height = number('layer_height')
+        self.foot = number('elefant_foot_compensation') if elephant_foot is None else elephant_foot
+        self.foot_layers = number('elefant_foot_compensation_layers')
+        if not 0 <= self.foot <= 0.3 or not self.foot_layers.is_integer() or self.foot_layers < 1:
+            raise ValueError('Use 0–0.3 mm elephant foot compensation over at least one layer.')
         self.second_layer = '\n'.join(c for c in _commands(pieces[2]) if c.startswith(('M104 ', 'M140 ')))
         self.layer_commands = tuple(c for c in _commands(pieces[1].split(';TYPE:')[0])
                                     if c in ('LOG_Z', 'G92 E0'))
