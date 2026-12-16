@@ -10,7 +10,8 @@
 }
 
 body { max-width: 90rem; margin: auto; padding: 1.25rem; }
-h1 { margin: 0 0 1rem; font-size: 1.5rem; }
+h1 { margin: 0; font-size: 1.5rem; }
+header p { max-width: 80ch; margin: .35rem 0 1rem; }
 main { display: grid; grid-template-columns: minmax(0, 24rem) minmax(0, 1fr); gap: 1.25rem; }
 form, section { min-width: 0; }
 form { display: grid; gap: .75rem; align-content: start; }
