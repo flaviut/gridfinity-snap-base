@@ -121,7 +121,14 @@ function pack(jobs: Plate[], tiles: Tile[], usable: Point) {
     else beds.set(key, { placements, copies: 1 })
     pending = remaining
   }
-  return [...beds.values()]
+  return [...beds.values()].map(({ copies, placements }) => ({
+    copies,
+    placements: placements.map(position => {
+      const original = jobs[position.job]
+      const plate = position.angle ? new Plate(original.depths.toReversed(), original.widths) : original
+      return { ...position, plate }
+    }),
+  }))
 }
 
 export function buildProject(settings: Settings, printer?: Printer) {

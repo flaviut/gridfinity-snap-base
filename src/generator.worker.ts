@@ -1,5 +1,6 @@
 import { archive } from './archive'
 import { buildProject, drawing, type Project, type Settings } from './drawer'
+import { estimate } from './gcode'
 import { Printer } from './orca'
 import { PITCH } from './plates'
 
@@ -37,8 +38,12 @@ scope.onmessage = async ({ data }: MessageEvent<Request>) => {
     const plates = project.tiles.length
     const beds = project.beds.reduce((total, bed) => total + bed.copies, 0)
     const parts = beds ? ` · ${plates} ${plates === 1 ? 'plate' : 'plates'} · ${beds} print ${beds === 1 ? 'bed' : 'beds'}` : ''
-    scope.postMessage({ type: 'preview', version, svg: drawing(project), summary: `${cols} × ${rows} cells${parts}`,
-      printable: !!printer } satisfies Response)
+    const { grams, seconds } = estimate(project)
+    const minutes = Math.max(1, Math.round(seconds / 60))
+    const duration = minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`
+    const mass = grams < 10 ? grams.toFixed(1) : Math.round(grams)
+    const summary = `${cols} × ${rows} cells${parts} · ~${mass} g ${printer ? `${printer.material} · ~${duration}` : 'PETG'}`
+    scope.postMessage({ type: 'preview', version, svg: drawing(project), summary, printable: !!printer } satisfies Response)
   } catch (error) {
     scope.postMessage({ type: 'error', version, message: error instanceof Error ? error.message : String(error) } satisfies Response)
   }

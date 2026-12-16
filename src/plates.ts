@@ -286,7 +286,9 @@ function* sockets(plate: Plate, pitch: number, loss: number, face: number, sprin
   yield* loops
 }
 
-export function* layers(plate: Plate, printer: Printer) {
+type LayerSettings = Pick<Printer, 'height' | 'firstHeight' | 'foot' | 'footLayers'>
+
+export function* layers(plate: Plate, printer: LayerSettings) {
   const outer = seamWalls()
   const seams = Array.from(plate.cells(), seamWalls)
   const count = 1 + roundEven((3.85 - printer.firstHeight) / printer.height)

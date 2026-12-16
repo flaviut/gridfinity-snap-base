@@ -73,6 +73,7 @@ export class Printer {
   readonly name
   readonly bed
   readonly material
+  readonly density
   readonly filamentArea
   readonly flow
   readonly firstFlow
@@ -158,6 +159,7 @@ export class Printer {
     this.name = setting('printer_settings_id')
     this.bed = readBed(setting('printable_area'), data.get('bed_exclude_area') ?? '')
     this.material = setting('filament_type').split(';')[0]
+    this.density = number('filament_density')
     this.filamentArea = Math.PI * (number('filament_diameter') / 2) ** 2
     this.flow = number('filament_flow_ratio') * number('print_flow_ratio')
     this.firstFlow = number('first_layer_flow_ratio')
