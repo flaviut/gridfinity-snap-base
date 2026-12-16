@@ -1,0 +1,22 @@
+---
+import '../style.css'
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gridfinity Snap Base</title>
+    <link rel="icon" href="data:," />
+  </head>
+  <body>
+    <header><h1>Gridfinity Snap Base</h1></header>
+    <main></main>
+  </body>
+</html>
+<script>
+  import { mount } from 'svelte'
+  import App from '../App.svelte'
+
+  mount(App, { target: document.querySelector('main')! })
+</script>
